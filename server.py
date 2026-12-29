@@ -486,12 +486,20 @@ class ActionService:
             output = self.config.backend.predict(vector)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
         actions = split_actions(self.config, output)
+        # The stateless policy has no text tokenizer: count each input state value as one input
+        # token and each returned action value as one output token so upstreams can meter it.
+        input_tokens = int(vector.size)
+        output_tokens = int(output.size)
         return {
             "actions": actions,
             "horizon": self.config.horizon,
             "action_hz": meta["action_hz"],
             "session_id": meta["session_id"],
-            "usage": {"latency_ms": latency_ms},
+            "usage": {
+                "latency_ms": latency_ms,
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+            },
             "latency_ms": latency_ms,
         }
 
