@@ -2,13 +2,15 @@
 """Config-driven HTTP action worker for embodied-inference-server (http_vla /act contract).
 
 The service is intentionally generic: every model-specific detail (weights, input/output part
-names and widths, per-part normalization offsets, horizon, action_hz, auth env var) lives in a
-JSON config file. Adding another model means writing another config; adding another weight
-format means registering another backend in ``BACKENDS``.
+names and widths, per-part normalization offsets, horizon, action_hz, auth env var, optional
+``postprocess``) lives in a model bundle's JSON config file. The engine also maintains
+per-session state for inputs declared with ``"source": "session"`` (for example a policy's
+``last_action`` feedback) and clears it on ``reset`` / ``POST /reset``. Adding another model
+means writing another config; adding another weight format means registering a backend.
 
 Usage:
-    MODEL_API_KEY=<token> python server.py --config config.json --host 0.0.0.0 --port 8200
-    python server.py --config config.json --no-auth          # isolated tests only
+    MODEL_API_KEY=<token> python server.py --config <bundle>/config.json --host 0.0.0.0 --port 8200
+    python server.py --config <bundle>/config.json --no-auth          # isolated tests only
 
 The first stdout line is ``READY {...}`` with the resolved model, URL, auth key (or
 "disabled"), state/action parts, horizon, action_hz and warmup time.
@@ -26,6 +28,7 @@ import secrets
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -73,8 +76,7 @@ class Backend:
 class MLPNPZBackend(Backend):
     """NumPy MLP exported as ``W{i}`` / ``b{i}`` layers with ELU(alpha=1) hidden activations.
 
-    Compatible with ``rebot_lab.policy_io.NumpyMLPPolicy`` and ``tools/onnx_to_npz.py``. Extra
-    non-weight arrays (for example ``bounce_span``) are kept as read-only metadata.
+    Extra non-weight arrays are kept as read-only metadata and exposed via ``/info``.
     """
 
     type = "mlp_npz"
@@ -136,10 +138,210 @@ def register_backend(kind: str, factory: Callable[[dict[str, Any], Path], Backen
 register_backend(MLPNPZBackend.type, MLPNPZBackend)
 
 
+# --------------------------------------------------------------------------- postprocess
+
+POSTPROCESS_TYPES: dict[str, type["Postprocess"]] = {}
+
+
+class Postprocess:
+    """Generic, per-session postprocessing of a raw model action vector.
+
+    Implementations turn a backend's raw output into the command vector the client can
+    execute directly (for example joint targets). State is per model session; ``clone()``
+    returns an isolated instance with freshly reset state.
+    """
+
+    type = "base"
+
+    def reset(self) -> None:
+        raise NotImplementedError
+
+    def __call__(self, raw: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
+    def clone(self) -> "Postprocess":
+        raise NotImplementedError
+
+    def describe(self) -> dict[str, Any]:
+        return {"type": self.type}
+
+
+class EmaWindowPostprocess(Postprocess):
+    """Normalized action -> clipped/scaled -> (ready ± span) EMA -> slew -> level offset."""
+
+    type = "ema_window"
+    _ALLOWED = {
+        "type",
+        "feedback_part",
+        "action_scale",
+        "clip",
+        "ema_alpha",
+        "ready",
+        "span",
+        "max_speed",
+        "control_dt",
+        "control_hz",
+        "level_offset",
+        "level_offset_env",
+    }
+
+    def __init__(self, options: dict[str, Any], width: int) -> None:
+        unknown = sorted(set(options) - self._ALLOWED)
+        if unknown:
+            raise ConfigError(f"unknown postprocess keys: {', '.join(unknown)}")
+        self.width = int(width)
+        if self.width <= 0:
+            raise ConfigError("postprocess needs a positive action width")
+
+        self.action_scale = _positive_float(options.get("action_scale", 1.0), "postprocess.action_scale")
+        clip = options.get("clip", [-1.0, 1.0])
+        if (
+            not isinstance(clip, list)
+            or len(clip) != 2
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in clip)
+            or not all(math.isfinite(float(v)) for v in clip)
+            or float(clip[0]) >= float(clip[1])
+        ):
+            raise ConfigError("postprocess.clip must be [low, high] with low < high")
+        self.clip = (float(clip[0]), float(clip[1]))
+
+        alpha = options.get("ema_alpha", 1.0)
+        if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or not (
+            math.isfinite(alpha) and 0 < alpha <= 1
+        ):
+            raise ConfigError("postprocess.ema_alpha must be in (0, 1]")
+        self.ema_alpha = float(alpha)
+
+        ready = options.get("ready")
+        span = options.get("span")
+        if (ready is None) != (span is None):
+            raise ConfigError("postprocess.ready and postprocess.span must be provided together")
+        self.ready = self._vector(ready, "postprocess.ready", None) if ready is not None else None
+        if span is not None:
+            span_values = self._vector(span, "postprocess.span", None)
+            if np.any(span_values <= 0):
+                raise ConfigError("postprocess.span values must be positive")
+            self.span = span_values
+        else:
+            self.span = None
+
+        max_speed = options.get("max_speed")
+        dt = options.get("control_dt")
+        control_hz = options.get("control_hz")
+        self.rate: float | None = None
+        if max_speed is not None or dt is not None or control_hz is not None:
+            speed = _positive_float(max_speed, "postprocess.max_speed")
+            if dt is not None:
+                if control_hz is not None:
+                    raise ConfigError("postprocess takes control_dt or control_hz, not both")
+                control_dt = _positive_float(dt, "postprocess.control_dt")
+            else:
+                control_dt = 1.0 / _positive_float(control_hz, "postprocess.control_hz")
+            self.rate = speed * control_dt
+
+        level_offset = self._vector(options.get("level_offset"), "postprocess.level_offset", 0.0)
+        env_name = options.get("level_offset_env")
+        self.level_offset_env = env_name
+        if env_name is not None:
+            if not isinstance(env_name, str) or not env_name:
+                raise ConfigError("postprocess.level_offset_env must be a non-empty string")
+            raw_env = os.environ.get(env_name, "").strip()
+            if raw_env:
+                try:
+                    parsed = json.loads(raw_env)
+                except ValueError:
+                    parsed = [item.strip() for item in raw_env.split(",") if item.strip()]
+                level_offset = self._vector(parsed, f"environment {env_name}", None)
+        self.level_offset = level_offset
+        self.feedback_part = options.get("feedback_part")
+        if self.feedback_part is not None and not isinstance(self.feedback_part, str):
+            raise ConfigError("postprocess.feedback_part must be a string")
+        self.prev_target = np.zeros(self.width, dtype=np.float64)
+        self.target_model = np.zeros(self.width, dtype=np.float64)
+        self.last_feedback = np.zeros(self.width, dtype=np.float64)
+        self.reset()
+
+    def _vector(self, value: Any, name: str, default: float | None) -> np.ndarray:
+        if value is None:
+            if default is None:
+                raise ConfigError(f"{name} is required")
+            value = [default] * self.width
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = [value] * self.width
+        if not isinstance(value, list) or len(value) != self.width:
+            raise ConfigError(f"{name} must be {self.width} numbers")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
+            raise ConfigError(f"{name} must hold numbers")
+        arr = np.asarray(value, dtype=np.float64)
+        if not np.isfinite(arr).all():
+            raise ConfigError(f"{name} must be finite")
+        return arr
+
+    def reset(self) -> None:
+        self.target_model = (
+            self.ready.copy() if self.ready is not None else np.zeros(self.width, dtype=np.float64)
+        )
+        self.prev_target = self.target_model.copy()
+        self.last_feedback = np.zeros(self.width, dtype=np.float64)
+
+    def clone(self) -> "EmaWindowPostprocess":
+        other = object.__new__(type(self))
+        other.__dict__.update(self.__dict__)
+        other.reset()
+        return other
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "width": self.width,
+            "action_scale": self.action_scale,
+            "clip": list(self.clip),
+            "ema_alpha": self.ema_alpha,
+            "windowed": self.ready is not None,
+            "slew": self.rate is not None,
+            "level_offset_env": self.level_offset_env,
+        }
+
+    def __call__(self, raw: np.ndarray) -> np.ndarray:
+        values = np.asarray(raw, dtype=np.float64).reshape(-1)
+        if values.shape != (self.width,) or not np.isfinite(values).all():
+            raise RequestError(500, "internal_error", "the model returned an invalid action vector")
+        scaled = np.clip(values * self.action_scale, self.clip[0], self.clip[1])
+        # The policy's last_action feedback is the scaled/clipped action entering the EMA.
+        self.last_feedback = scaled.copy()
+        if self.ready is not None and self.span is not None:
+            lower = self.ready - self.span
+            upper = self.ready + self.span
+            target = (scaled + 1.0) * 0.5 * (upper - lower) + lower
+            ema = self.ema_alpha * target + (1.0 - self.ema_alpha) * self.prev_target
+            ema = np.clip(ema, lower, upper)
+            self.prev_target = ema
+        else:
+            ema = self.ema_alpha * scaled + (1.0 - self.ema_alpha) * self.prev_target
+            self.prev_target = ema
+        if self.rate is not None:
+            delta = np.clip(ema - self.target_model, -self.rate, self.rate)
+            self.target_model = self.target_model + delta
+        else:
+            self.target_model = ema
+        return self.target_model - self.level_offset
+
+
+POSTPROCESS_TYPES[EmaWindowPostprocess.type] = EmaWindowPostprocess
+
+
+def _positive_float(value: Any, name: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not (
+        math.isfinite(float(value)) and float(value) > 0
+    ):
+        raise ConfigError(f"{name} must be a finite positive number")
+    return float(value)
+
+
 # --------------------------------------------------------------------------- config
 
 
-def _part_list(raw: Any, field: str) -> list[dict[str, Any]]:
+def _part_list(raw: Any, field: str, *, allow_source: bool = False) -> list[dict[str, Any]]:
     if not isinstance(raw, list) or not raw:
         raise ConfigError(f"{field} must be a non-empty list")
     parts: list[dict[str, Any]] = []
@@ -157,6 +359,12 @@ def _part_list(raw: Any, field: str) -> list[dict[str, Any]]:
             raise ConfigError(f"{field}[{index}].width must be a positive integer")
         seen.add(name)
         part: dict[str, Any] = {"part": name, "width": width}
+        source = item.get("source", "client")
+        if source not in ("client", "session"):
+            raise ConfigError(f"{field}[{index}].source must be 'client' or 'session'")
+        if source == "session" and not allow_source:
+            raise ConfigError(f"{field}[{index}] does not take source")
+        part["source"] = source
         for key in ("offset", "scale"):
             value = item.get(key)
             if value is None:
@@ -200,6 +408,7 @@ class ModelConfig:
             "max_body_mb",
             "api_key_env",
             "allow_flat_state",
+            "postprocess",
         }
         unknown = sorted(set(raw) - allowed)
         if unknown:
@@ -223,11 +432,13 @@ class ModelConfig:
         self.backend: Backend = SUPPORTED_BACKENDS[kind](options, self.base_dir)
         self.backend_type = str(kind)
 
-        self.inputs = _part_list(raw.get("inputs"), "inputs")
+        self.inputs = _part_list(raw.get("inputs"), "inputs", allow_source=True)
         self.outputs = _part_list(raw.get("outputs"), "outputs")
         for part in self.outputs:
             if "offset" in part or "scale" in part:
                 raise ConfigError("outputs do not take offset/scale")
+            if part.get("source", "client") != "client":
+                raise ConfigError("outputs do not take source")
         input_total = sum(part["width"] for part in self.inputs)
         output_total = sum(part["width"] for part in self.outputs)
         if input_total != self.backend.input_width:
@@ -269,6 +480,32 @@ class ModelConfig:
         self.allow_flat_state = raw.get("allow_flat_state", True)
         if not isinstance(self.allow_flat_state, bool):
             raise ConfigError("allow_flat_state must be a boolean")
+
+        self.postprocess: Postprocess | None = None
+        self.feedback_part: str | None = None
+        post_raw = raw.get("postprocess")
+        if post_raw is not None:
+            if not isinstance(post_raw, dict):
+                raise ConfigError("postprocess must be an object")
+            kind = post_raw.get("type")
+            if kind not in POSTPROCESS_TYPES:
+                raise ConfigError(
+                    f"unknown postprocess type {kind!r}; available: {', '.join(sorted(POSTPROCESS_TYPES))}"
+                )
+            options = {key: value for key, value in post_raw.items() if key != "type"}
+            self.postprocess = POSTPROCESS_TYPES[kind](options, self.action_width)
+            feedback = getattr(self.postprocess, "feedback_part", None)
+            if feedback is not None:
+                if feedback not in self.session_state_parts():
+                    raise ConfigError(
+                        f"postprocess.feedback_part {feedback!r} must name an input part with source 'session'"
+                    )
+                if self.session_state_parts()[feedback] != self.action_width:
+                    raise ConfigError(
+                        f"postprocess.feedback_part {feedback!r} width must equal output width "
+                        f"{self.action_width}"
+                    )
+                self.feedback_part = feedback
         self.source_path = str(path)
 
     @property
@@ -282,6 +519,20 @@ class ModelConfig:
     def state_parts(self) -> dict[str, int]:
         return {part["part"]: part["width"] for part in self.inputs}
 
+    def client_state_parts(self) -> dict[str, int]:
+        return {
+            part["part"]: part["width"] for part in self.inputs if part.get("source", "client") == "client"
+        }
+
+    def session_state_parts(self) -> dict[str, int]:
+        return {
+            part["part"]: part["width"] for part in self.inputs if part.get("source") == "session"
+        }
+
+    @property
+    def stateless(self) -> bool:
+        return self.postprocess is None and not self.session_state_parts()
+
     def action_parts(self) -> dict[str, int]:
         return {part["part"]: part["width"] for part in self.outputs}
 
@@ -290,6 +541,8 @@ class ModelConfig:
             "model": self.model,
             "backend": self.backend_type,
             "state_parts": self.state_parts(),
+            "client_state_parts": self.client_state_parts(),
+            "session_state_parts": self.session_state_parts(),
             "action_parts": self.action_parts(),
             "state_width": self.state_width,
             "action_width": self.action_width,
@@ -299,6 +552,7 @@ class ModelConfig:
                 {
                     "part": part["part"],
                     "width": part["width"],
+                    "source": part.get("source", "client"),
                     "offset": part.get("offset"),
                     "scale": part.get("scale"),
                     "aliases": part["aliases"],
@@ -306,8 +560,9 @@ class ModelConfig:
                 for part in self.inputs
             ],
             "outputs": [{"part": part["part"], "width": part["width"]} for part in self.outputs],
+            "postprocess": self.postprocess.describe() if self.postprocess is not None else None,
             "backend_metadata": self.backend.metadata,
-            "stateless": True,
+            "stateless": self.stateless,
             "endpoints": ["GET /health", "GET /info", "POST /act", "POST /reset"],
         }
 
@@ -334,23 +589,38 @@ def _numbers(value: Any, width: int, name: str) -> list[float]:
     return numbers
 
 
-def build_observation(config: ModelConfig, observation: Any) -> np.ndarray:
-    """Parse the named state parts, validate them and assemble the normalized model input."""
+def build_observation(
+    config: ModelConfig,
+    observation: Any,
+    session_parts: dict[str, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Parse the named state parts, validate them and assemble the normalized model input.
+
+    Parts with ``source: session`` are supplied by the service's per-session state and are
+    not required from the client; any client-provided value for such a part is ignored.
+    """
     if not isinstance(observation, dict):
         raise RequestError(422, "invalid_request", "observation must be an object")
+    session_parts = session_parts or {}
 
     flat: list[float] | None = None
+    flat_client_only = False
     state = observation.get("state")
+    client_width = sum(config.client_state_parts().values())
     if isinstance(state, list):
         if not config.allow_flat_state:
             raise RequestError(422, "invalid_request", "observation.state must be an object of named parts")
-        if len(state) != config.state_width:
+        if len(state) == config.state_width:
+            flat = _numbers(state, config.state_width, "state")
+        elif config.session_state_parts() and len(state) == client_width:
+            flat = _numbers(state, client_width, "state")
+            flat_client_only = True
+        else:
             raise RequestError(
                 422,
                 "invalid_request",
                 f"observation.state has {len(state)} values, expected {config.state_width}",
             )
-        flat = _numbers(state, config.state_width, "state")
         parts: dict[str, Any] = {}
     elif state is None or isinstance(state, dict):
         parts = dict(state or {})
@@ -365,8 +635,25 @@ def build_observation(config: ModelConfig, observation: Any) -> np.ndarray:
     cursor = 0
     for part in config.inputs:
         width = part["width"]
-        if flat is not None:
-            raw = flat[cursor : cursor + width]
+        if part.get("source") == "session":
+            if flat is not None and not flat_client_only:
+                cursor += width
+            if part["part"] not in session_parts:
+                raise RequestError(
+                    500, "internal_error", f"session state is missing part {part['part']!r}"
+                )
+            raw = np.asarray(session_parts[part["part"]], dtype=np.float64).reshape(-1)
+            if raw.shape != (width,):
+                raise RequestError(
+                    500, "internal_error", f"session state part {part['part']!r} has wrong width"
+                )
+        elif flat is not None:
+            if flat_client_only:
+                raw = flat[cursor : cursor + width]
+                cursor += width
+            else:
+                raw = flat[cursor : cursor + width]
+                cursor += width
         else:
             key = next(
                 (name for name in [part["part"], *part["aliases"]] if name in parts),
@@ -377,7 +664,7 @@ def build_observation(config: ModelConfig, observation: Any) -> np.ndarray:
                     422, "invalid_request", f"observation.state is missing part {part['part']!r}"
                 )
             raw = _numbers(parts[key], width, part["part"])
-        cursor += width
+            cursor += width
         values = np.asarray(raw, dtype=np.float64)
         if "offset" in part:
             values = values - np.asarray(part["offset"], dtype=np.float64)
@@ -400,7 +687,7 @@ def split_actions(config: ModelConfig, output: np.ndarray) -> dict[str, list[lis
     return actions
 
 
-def parse_act_request(config: ModelConfig, body: Any) -> tuple[np.ndarray, dict[str, Any]]:
+def parse_act_request(config: ModelConfig, body: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(body, dict):
         raise RequestError(400, "invalid_request", "the request body must be a JSON object")
     model = body.get("model")
@@ -436,21 +723,70 @@ def parse_act_request(config: ModelConfig, body: Any) -> tuple[np.ndarray, dict[
             )
     if "observation" not in body:
         raise RequestError(422, "invalid_request", "observation is required")
-    vector = build_observation(config, body["observation"])
-    return vector, {"session_id": session_id, "reset": reset, "action_hz": float(action_hz)}
+    if not isinstance(body["observation"], dict):
+        raise RequestError(422, "invalid_request", "observation must be an object")
+    return body["observation"], {
+        "session_id": session_id,
+        "reset": reset,
+        "action_hz": float(action_hz),
+    }
 
 
 # --------------------------------------------------------------------------- HTTP
 
 
+class _Session:
+    """Per-session model state: server-managed input parts and postprocess state."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        self.config = config
+        self.parts: dict[str, np.ndarray] = {}
+        self.postprocess: Postprocess | None = None
+        self.reset()
+
+    def reset(self) -> None:
+        self.parts = {
+            part["part"]: np.zeros(part["width"], dtype=np.float64)
+            for part in self.config.inputs
+            if part.get("source") == "session"
+        }
+        self.postprocess = (
+            self.config.postprocess.clone() if self.config.postprocess is not None else None
+        )
+
+
 class ActionService:
     """Transport-independent service core; the HTTP handler and tests share it."""
+
+    MAX_SESSIONS = 256
 
     def __init__(self, config: ModelConfig, api_key: str, auth_enabled: bool = True) -> None:
         self.config = config
         self.api_key = api_key
         self.auth_enabled = auth_enabled and bool(api_key)
         self._lock = threading.Lock()
+        self._sessions: "OrderedDict[str, _Session]" = OrderedDict()
+
+    def _session(self, session_id: str | None) -> _Session:
+        key = session_id or ""
+        session = self._sessions.get(key)
+        if session is None:
+            session = _Session(self.config)
+            self._sessions[key] = session
+            while len(self._sessions) > self.MAX_SESSIONS:
+                self._sessions.popitem(last=False)
+        else:
+            self._sessions.move_to_end(key)
+        return session
+
+    def reset(self, session_id: str | None = None) -> None:
+        """Clear one session's state, or all sessions when ``session_id`` is omitted."""
+        with self._lock:
+            if session_id is None:
+                self._sessions.clear()
+            else:
+                self._sessions.pop(session_id or "", None)
+            self.config.backend.reset()
 
     def authorized(self, headers: Any) -> bool:
         if not self.auth_enabled:
@@ -472,22 +808,45 @@ class ActionService:
             "state_dim": self.config.state_width,
             "action_dim": self.config.action_width,
             "state_parts": self.config.state_parts(),
+            "client_state_parts": self.config.client_state_parts(),
+            "session_state_parts": self.config.session_state_parts(),
             "action_parts": self.config.action_parts(),
             "horizon": self.config.horizon,
             "action_hz": self.config.action_hz,
+            "stateless": self.config.stateless,
         }
 
     def act(self, body: Any) -> dict[str, Any]:
-        vector, meta = parse_act_request(self.config, body)
+        observation, meta = parse_act_request(self.config, body)
         started = time.perf_counter()
         with self._lock:
+            session = self._session(meta["session_id"])
             if meta["reset"]:
                 self.config.backend.reset()
-            output = self.config.backend.predict(vector)
+                session.reset()
+            vector = build_observation(self.config, observation, session.parts)
+            raw_output = np.asarray(
+                self.config.backend.predict(vector), dtype=np.float64
+            ).reshape(-1)
+            if (
+                raw_output.shape != (self.config.action_width,)
+                or not np.isfinite(raw_output).all()
+            ):
+                raise RequestError(500, "internal_error", "the model returned an invalid action vector")
+            if session.postprocess is not None:
+                output = session.postprocess(raw_output)
+                feedback = session.postprocess.last_feedback
+            else:
+                output = raw_output
+                feedback = raw_output
+            if self.config.feedback_part is not None:
+                session.parts[self.config.feedback_part] = np.asarray(
+                    feedback, dtype=np.float64
+                ).reshape(-1).copy()
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
         actions = split_actions(self.config, output)
-        # The stateless policy has no text tokenizer: count each input state value as one input
-        # token and each returned action value as one output token so upstreams can meter it.
+        # Count each input state value as one input token and each returned action value as one
+        # output token so upstreams can meter usage.
         input_tokens = int(vector.size)
         output_tokens = int(output.size)
         return {
@@ -594,8 +953,10 @@ def make_handler(service: ActionService) -> type[BaseHTTPRequestHandler]:
                     seed = body.get("seed")
                     if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
                         raise RequestError(422, "invalid_request", "seed must be an integer or null")
-                    with service._lock:
-                        service.config.backend.reset()
+                    session_id = body.get("session_id")
+                    if session_id is not None and not isinstance(session_id, str):
+                        raise RequestError(422, "invalid_request", "session_id must be a string or null")
+                    service.reset(session_id)
                     self._send(200, {"ok": True, "model": service.config.model})
                     return
                 self._send(200, service.act(body))
@@ -631,7 +992,7 @@ def serve(
 
     server = ThreadingHTTPServer((host, port), make_handler(service))
     bound_host, bound_port = server.server_address[:2]
-    display_host = "127.0.0.1" if bound_host in ("0.0.0.0", "::") else bound_host
+    display_host = "localhost" if bound_host in ("0.0.0.0", "::") else bound_host
     urls = [f"http://{display_host}:{bound_port}"]
     ready = {
         "model": config.model,

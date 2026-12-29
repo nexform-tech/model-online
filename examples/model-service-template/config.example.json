@@ -1,0 +1,30 @@
+{
+  "model": "example-policy",
+  "backend": {
+    "type": "demo",
+    "input_width": 8,
+    "output_width": 8,
+    "gain": 1.0
+  },
+  "inputs": [
+    {"part": "arm_q", "width": 7},
+    {"part": "gripper", "width": 1}
+  ],
+  "outputs": [
+    {"part": "arm_q", "width": 7},
+    {"part": "gripper", "width": 1}
+  ],
+  "horizon": 1,
+  "action_hz": 20.0,
+  "max_body_mb": 32,
+  "api_key_env": "MODEL_API_KEY",
+  "allow_flat_state": true,
+  "resources": {
+    "require_gpu": false,
+    "min_gpu_memory_mb": 0,
+    "min_system_memory_mb": 0
+  },
+  "warmup": {
+    "runs": 1
+  }
+}

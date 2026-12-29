@@ -1,0 +1,13 @@
+.git
+tests
+__pycache__
+*.pyc
+*.log
+.env
+.pytest_cache
+.venv
+config.json
+*.npz
+*.pt
+*.pth
+*.onnx

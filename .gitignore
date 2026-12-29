@@ -1,0 +1,26 @@
+# Model configs/weights live in model-bundles, never in the engine repo
+/config.json
+*.npz
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.safetensors
+
+# Build / caches
+build/
+dist/
+*.whl
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+.venv-*/
+
+# Local runtime / secrets
+*.log
+.env
+.env.local
