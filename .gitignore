@@ -1,4 +1,4 @@
-# Model configs/weights live in model-bundles, never in the engine repo
+# Model configs/weights live in bundles/, never in the engine root
 /config.json
 *.npz
 *.pt

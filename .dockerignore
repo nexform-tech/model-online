@@ -1,5 +1,6 @@
 .git
 tests
+bundles
 __pycache__
 *.pyc
 *.log

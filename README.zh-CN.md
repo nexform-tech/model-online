@@ -1,8 +1,10 @@
+[English](README.md) | 简体中文
+
 # model-online：可配置的动作推理服务引擎
 
-通用 HTTP 动作推理服务，对接 `nexform-embodied-platform/inference/` 的 `http_vla` provider（`POST /act`）。
+面向 NexForm 具身智能平台部署者的通用 HTTP 动作推理服务，对接 `nexform-embodied-platform/inference/` 的 `http_vla` provider（`POST /act`）。
 服务本身**不写死任何模型**：权重路径、输入/输出 part、归一化偏移、horizon、action_hz、鉴权环境变量、
-可选的 `postprocess` 后处理段都在模型包（`model-bundles/<name>/config.json`）里；引擎仓库不包含具体模型配置或权重。
+可选的 `postprocess` 后处理段都在模型包（`bundles/<name>/config.json`）里；引擎仓库不包含具体模型配置或权重。
 
 ```text
 dreamlabs-client → inference (/v1/get_action) → http_vla provider → 本服务 (/act) → 模型包权重
@@ -10,11 +12,16 @@ dreamlabs-client → inference (/v1/get_action) → http_vla provider → 本服
 
 ## 目录
 
+单仓 + 模型包目录（参考 `litearm-studio` 的单仓组织方式）：
+
 | 路径 | 作用 |
 | --- | --- |
 | `server.py` | HTTP 服务、请求校验、观测归一化、后端注册表、`postprocess`、会话状态、`mlp_npz` 后端 |
 | `Dockerfile` | 仅引擎镜像（不包含模型配置/权重） |
 | `tests/test_server.py` | CPU 单元测试（临时 fixture，不依赖具体模型包） |
+| `bundles/` | 模型包目录：`config.json`、`manifest.json`、README 输出入仓，权重文件本地保留并被 `.gitignore` 忽略 |
+| `bundles/scripts/validate_bundles.py` | 校验模型包配置/清单一致性与权重 sha256 |
+| `Makefile` | `make test` / `make gates` / `make bundles` |
 
 ## 启动
 
@@ -37,7 +44,7 @@ python server.py --config <bundle>/config.json --host 0.0.0.0 --port 8200
 docker build -t model-online-engine .
 docker run --rm -p 8200:8200 \
   -e MODEL_API_KEY='<共享令牌>' \
-  -v /path/to/model-bundles/<name>:/models:ro \
+  -v /path/to/bundles/<name>:/models:ro \
   model-online-engine
 # 默认执行 --config /models/config.json；也可在命令后追加 --config /models/<name>/config.json
 ```
@@ -162,7 +169,7 @@ docker run --rm -p 8200:8200 \
 
 ## 模型包与平台接入
 
-- 模型包目录约定与 `manifest.json` 字段见 `model-bundles/<name>/README.md`。
+- 模型包目录位于 `bundles/<name>/`，目录约定与 `manifest.json` 字段见 `bundles/<name>/README.md`。
 - 平台侧通过 `inference` 的 `http_vla` provider 指向本服务；`action_schema` 与 `outputs` 保持一致，客户端只按模型契约消费动作，不需要任何任务插件或动作适配器。
 - 新增权重格式：实现 `Backend` 子类（`predict`，可选 `reset`，声明 `input_width`/`output_width`/`horizon`）并调用 `register_backend("type", cls)`。
 - 自定义后处理：实现 `Postprocess` 子类并注册到 `POSTPROCESS_TYPES`。
@@ -171,5 +178,13 @@ docker run --rm -p 8200:8200 \
 
 ```bash
 cd model-online
+make test     # 引擎测试 + 示例模板测试
+make gates    # 引擎隔离门禁（无具体模型名/本机 IP/入库权重）
+make bundles  # 校验 bundles/ 下的模型包与权重 sha256
+```
+
+或直接运行：
+
+```bash
 python -m unittest discover -s tests -v
 ```

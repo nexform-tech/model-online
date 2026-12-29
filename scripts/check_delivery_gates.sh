@@ -28,7 +28,8 @@ for path in config.json model-bundle.json; do
     fail_step "concrete model config present in engine repo: $path"
   fi
 done
-disk_weights="$(find . \( -name .git -o -name .venv -o -name node_modules \) -prune -o \
+# Weights are allowed on disk only under bundles/ (ignored locally, checked by bundles/scripts/validate_bundles.py).
+disk_weights="$(find . \( -name .git -o -name .venv -o -name node_modules -o -name bundles \) -prune -o \
   -type f \( -name '*.npz' -o -name '*.pt' -o -name '*.pth' -o -name '*.onnx' -o -name '*.ckpt' -o -name '*.safetensors' \) -print 2>/dev/null || true)"
 if [ -n "$disk_weights" ]; then
   echo "$disk_weights" >&2
@@ -44,7 +45,7 @@ if [ -n "$tracked_bad" ]; then
 fi
 
 # 4. No generated residue on disk (outside local dependency dirs).
-disk_bad="$(find . \( -name .git -o -name .venv -o -name node_modules \) -prune -o \
+disk_bad="$(find . \( -name .git -o -name .venv -o -name node_modules -o -name bundles \) -prune -o \
   \( -name '__pycache__' -o -name '*.egg-info' -o -name '.pytest_cache' -o -name '.ruff_cache' -o -name '.mypy_cache' \
      -o -name '*.pyc' -o -name '*.log' -o -name '.env' \) -print 2>/dev/null || true)"
 if [ -n "$disk_bad" ]; then

@@ -1,0 +1,15 @@
+# 权重文件不进 Git（部署时从制品库/OSS/挂载获取）
+*.npz
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.safetensors
+
+# 本机/运行产物
+.env
+*.log
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/

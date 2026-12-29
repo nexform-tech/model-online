@@ -1,0 +1,55 @@
+{
+  "model": "litearm-pingpong-v3-7750",
+  "backend": {
+    "type": "mlp_npz",
+    "path": "./litearm_bounce_penhold139g_rx180_v3_7750.npz"
+  },
+  "inputs": [
+    {
+      "part": "arm_q",
+      "width": 7,
+      "offset": [-2.227655547191449, -0.7476399912111458, 0.1836973026267845, -2.5088813626722244, -1.5625082901787053, 0.5347180586766125, -0.22989458525010997]
+    },
+    {
+      "part": "arm_dq",
+      "width": 7
+    },
+    {
+      "part": "ball_pos",
+      "width": 3,
+      "offset": [0.44, 0.0, 0.36]
+    },
+    {
+      "part": "ball_vel",
+      "width": 3
+    },
+    {
+      "part": "last_action",
+      "width": 7,
+      "source": "session"
+    }
+  ],
+  "outputs": [
+    {
+      "part": "joint",
+      "width": 7
+    }
+  ],
+  "postprocess": {
+    "type": "ema_window",
+    "feedback_part": "last_action",
+    "action_scale": 0.85,
+    "clip": [-1.0, 1.0],
+    "ema_alpha": 0.3,
+    "ready": [-2.227655547191449, -0.7476399912111458, 0.1836973026267845, -2.5088813626722244, -1.5625082901787053, 0.5347180586766125, -0.22989458525010997],
+    "span": [0.1, 0.2, 0.16, 0.15, 0.1, 0.1, 0.16],
+    "max_speed": 1.0,
+    "control_hz": 50.0,
+    "level_offset_env": "MODEL_POSTPROCESS_LEVEL_OFFSET"
+  },
+  "horizon": 1,
+  "action_hz": 50.0,
+  "max_body_mb": 32,
+  "api_key_env": "MODEL_API_KEY",
+  "allow_flat_state": true
+}

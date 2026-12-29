@@ -1,0 +1,42 @@
+{
+  "name": "litearm-pingpong-v3-7750",
+  "version": "0.1.0",
+  "model": "litearm-pingpong-v3-7750",
+  "engine": {
+    "min_version": "0.1.0",
+    "config_contract": 1
+  },
+  "weight": {
+    "filename": "litearm_bounce_penhold139g_rx180_v3_7750.npz",
+    "sha256": "6ce4818a0d0e0efb1886aad9ebbbdbb4d7632430345a12c56d0e0193d9380c60",
+    "bytes": 197320,
+    "tracked_in_git": false,
+    "acquisition": "制品库/OSS/挂载：部署前将权重放入本模型包目录（或挂载到该路径）并校验 sha256；具体制品库地址由部署环境填写，不写入仓库。"
+  },
+  "platform_model": {
+    "checkpoint": "local/litearm-pingpong-v3-7750",
+    "provider": "litearm_pingpong",
+    "upstream_model": "litearm-pingpong-v3-7750",
+    "embodiment": "litearm",
+    "action_schema": {
+      "joint": 7
+    },
+    "state_parts": {
+      "arm_q": 7,
+      "arm_dq": 7,
+      "ball_pos": 3,
+      "ball_vel": 3
+    },
+    "session_state_parts": {
+      "last_action": 7
+    },
+    "default_horizon": 1,
+    "max_horizon": 1,
+    "action_hz": 50.0
+  },
+  "postprocess": {
+    "level_offset_env": "MODEL_POSTPROCESS_LEVEL_OFFSET",
+    "notes": "level_offset 默认全 0；现场标定值通过同名环境变量注入（JSON 数组或逗号分隔的 7 个数），不写死入库。last_action 反馈为经过 action_scale 与 clip 后的动作，与旧适配器一致。"
+  },
+  "requires_client_task_plugin": false
+}
