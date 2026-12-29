@@ -1,5 +1,7 @@
 [English](README.md) | 简体中文
 
+model-online 是面向 NexForm 具身智能平台部署的可配置 HTTP 动作推理服务引擎。它从模型包加载模型配置、权重与后处理，不写死任何模型。
+
 # model-online：可配置的动作推理服务引擎
 
 面向 NexForm 具身智能平台部署者的通用 HTTP 动作推理服务，对接 `nexform-embodied-platform/inference/` 的 `http_vla` provider（`POST /act`）。

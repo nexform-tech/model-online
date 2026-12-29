@@ -1,5 +1,7 @@
 English | [简体中文](README.zh-CN.md)
 
+model-online is a configurable HTTP action inference service engine for NexForm embodied platform deployments. It loads model-specific configuration, weights, and postprocessing from model bundles instead of hard-coding any model.
+
 # model-online: configurable action inference service engine
 
 A generic HTTP action inference service for NexForm embodied platform deployments. It serves the
